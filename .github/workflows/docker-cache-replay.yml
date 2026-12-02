@@ -11,7 +11,7 @@ on:
         description: Base BoringCache Docker cache tag
         required: false
         type: string
-        default: windmill-ce-replay-20261202
+        default: windmill-ce-public-20261202
       arch:
         description: Architectures to build
         required: false
@@ -79,7 +79,7 @@ jobs:
             "docker", "buildx", "build",
             "--file", "Dockerfile",
             "--platform", "linux/${ARCH}",
-            "--build-arg", "features=ce",
+            "--build-arg", "features=oss_core,operator,all_languages,jemalloc,dind,agent_worker_server",
             "--build-arg", "WM_BUILD_VERSION=${TARGET_COMMIT}",
             "--metadata-file", "${RUNNER_TEMP}/windmill-image.json",
             "--output", "type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true",
