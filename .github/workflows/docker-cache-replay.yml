@@ -24,7 +24,7 @@ jobs:
   ce:
     if: github.repository == 'boringcache/windmill' && github.ref == 'refs/heads/main' && vars.WINDMILL_DOCKER_CACHE_WORKSPACE != ''
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
       id-token: write
@@ -65,6 +65,8 @@ jobs:
             "docker", "buildx", "build",
             "--file", "Dockerfile",
             "--platform", "linux/amd64",
+            "--build-arg", "features=ce",
+            "--build-arg", "WM_BUILD_VERSION=${TARGET_COMMIT}",
             "--metadata-file", "${RUNNER_TEMP}/windmill-image.json",
             "--output", "type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true",
             ".",
