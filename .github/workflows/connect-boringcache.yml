@@ -1,0 +1,26 @@
+name: Connect BoringCache
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  connect:
+    if: github.repository == 'boringcache/windmill' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+    steps:
+      - name: Approve the Windmill pilot workspace
+        env:
+          CLI_SHA256: 3265af3b0f1c8866c9f8854585d2d1eb699120986e96a4e8eb1bbf7e11575ff0
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location \
+            https://artifacts.boringcache.com/releases/cli/v1.50.1/boringcache-linux-amd64 \
+            --output boringcache
+          printf '%s  boringcache\n' "$CLI_SHA256" | sha256sum --check
+          chmod +x boringcache
+          ./boringcache ci connect --oidc-provider github-actions

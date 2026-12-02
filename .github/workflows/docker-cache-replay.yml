@@ -1,0 +1,90 @@
+name: Windmill CE Docker cache replay
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Upstream Windmill commit SHA to replay
+        required: true
+        type: string
+      cache_tag:
+        description: Base BoringCache Docker cache tag
+        required: false
+        type: string
+        default: windmill-ce-replay-20261202
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windmill-ce-docker-cache-replay
+  cancel-in-progress: false
+
+jobs:
+  ce:
+    if: github.repository == 'boringcache/windmill' && github.ref == 'refs/heads/main' && vars.WINDMILL_DOCKER_CACHE_WORKSPACE != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+      packages: write
+    env:
+      IMAGE: ghcr.io/boringcache/windmill-ce-cache-pilot
+    steps:
+      - name: Checkout target commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set the Docker cache plan
+        env:
+          TARGET_COMMIT: ${{ inputs.commit }}
+          CACHE_TAG: ${{ inputs.cache_tag }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TARGET_COMMIT"
+          printf '\n%s\n' '**/.boringcache.toml' >> .dockerignore
+          cat > .boringcache.toml <<EOF
+          [adapters.docker]
+          tag = "${CACHE_TAG}"
+          no-git = true
+          fail-on-cache-error = true
+          mount-cache = true
+          command = [
+            "docker", "buildx", "build",
+            "--file", "Dockerfile",
+            "--platform", "linux/amd64",
+            "--metadata-file", "${RUNNER_TEMP}/windmill-image.json",
+            "--output", "type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true",
+            ".",
+          ]
+          EOF
+
+      - name: Build and push Windmill CE image
+        uses: boringcache/one@a2894d17026fed0b59cbe65fa3299f706fc6e07a # v1.50.1
+        env:
+          BORINGCACHE_DEFAULT_WORKSPACE: ${{ vars.WINDMILL_DOCKER_CACHE_WORKSPACE }}
+        with:
+          mode: docker
+          trust-policy: publish
+          fail-on-cache-error: true
+          diagnostics: summary
+
+      - name: Verify published digest
+        run: |
+          set -euo pipefail
+          digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/windmill-image.json")
+          ref="${IMAGE}@${digest}"
+          docker buildx imagetools inspect "$ref"
+          printf 'Verified published Windmill CE image: %s\n' "$ref" >> "$GITHUB_STEP_SUMMARY"
