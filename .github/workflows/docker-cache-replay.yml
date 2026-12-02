@@ -12,19 +12,32 @@ on:
         required: false
         type: string
         default: windmill-ce-replay-20261202
+      arch:
+        description: Architectures to build
+        required: false
+        type: choice
+        default: both
+        options:
+          - both
+          - amd64
+          - arm64
 
 permissions:
   contents: read
 
-concurrency:
-  group: windmill-ce-docker-cache-replay
-  cancel-in-progress: false
-
 jobs:
   ce:
     if: github.repository == 'boringcache/windmill' && github.ref == 'refs/heads/main' && vars.WINDMILL_DOCKER_CACHE_WORKSPACE != ''
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(inputs.arch == 'both' && '["amd64","arm64"]' || format('["{0}"]', inputs.arch)) }}
+    name: ce (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 90
+    concurrency:
+      group: windmill-ce-docker-cache-replay-${{ matrix.arch }}
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
@@ -51,6 +64,7 @@ jobs:
         env:
           TARGET_COMMIT: ${{ inputs.commit }}
           CACHE_TAG: ${{ inputs.cache_tag }}
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$TARGET_COMMIT"
@@ -64,7 +78,7 @@ jobs:
           command = [
             "docker", "buildx", "build",
             "--file", "Dockerfile",
-            "--platform", "linux/amd64",
+            "--platform", "linux/${ARCH}",
             "--build-arg", "features=ce",
             "--build-arg", "WM_BUILD_VERSION=${TARGET_COMMIT}",
             "--metadata-file", "${RUNNER_TEMP}/windmill-image.json",
@@ -84,9 +98,11 @@ jobs:
           diagnostics: summary
 
       - name: Verify published digest
+        env:
+          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/windmill-image.json")
           ref="${IMAGE}@${digest}"
           docker buildx imagetools inspect "$ref"
-          printf 'Verified published Windmill CE image: %s\n' "$ref" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Verified published Windmill CE %s image: %s\n' "$ARCH" "$ref" >> "$GITHUB_STEP_SUMMARY"
