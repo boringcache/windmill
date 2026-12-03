@@ -163,6 +163,8 @@ jobs:
       - name: Build and push Windmill CE image
         if: inputs.builder != 'aws'
         uses: boringcache/one@a2894d17026fed0b59cbe65fa3299f706fc6e07a # v1.50.1
+        env:
+          BORINGCACHE_EPHEMERAL_PRIVILEGED_RUNNER: ${{ inputs.builder == 'ubicloud' && '1' || '' }}
         with:
           cli-version: ${{ inputs.cli_version }}
           mode: docker
@@ -217,7 +219,7 @@ jobs:
       - name: Build and push Windmill CE image on AWS
         if: inputs.builder == 'aws'
         env:
-          AWS_CREDENTIAL_EXPIRATION: ${{ fromJSON(steps.aws.outputs.aws-expiration) }}
+          AWS_CREDENTIAL_EXPIRATION: ${{ fromJSON(steps.aws.outputs.aws-expiration || '""') }}
         run: boringcache ci run --fail-on-cache-error -- boringcache docker --verbose --remote aws --write
 
       - name: Remove runner SSH access
