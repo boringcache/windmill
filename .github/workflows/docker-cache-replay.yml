@@ -21,6 +21,25 @@ on:
           - both
           - amd64
           - arm64
+      builder:
+        description: Where the image builds
+        required: false
+        type: choice
+        default: github
+        options:
+          - github
+          - ubicloud
+          - aws
+      cli_version:
+        description: BoringCache CLI release or canary tag
+        required: false
+        type: string
+        default: v1.50.2
+      oci_debug:
+        description: Log each refused OCI cache request with its upstream status
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -32,11 +51,12 @@ jobs:
       fail-fast: false
       matrix:
         arch: ${{ fromJSON(inputs.arch == 'both' && '["amd64","arm64"]' || format('["{0}"]', inputs.arch)) }}
-    name: ce (${{ matrix.arch }})
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: 90
+    name: ce (${{ inputs.builder }} ${{ matrix.arch }})
+    runs-on: ${{ inputs.builder == 'ubicloud' && format('ubicloud-standard-16{0}', matrix.arch == 'arm64' && '-arm' || '') || (matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
+    environment: ${{ inputs.builder == 'aws' && 'windmill-docker-pilot' || '' }}
+    timeout-minutes: 120
     concurrency:
-      group: windmill-ce-docker-cache-replay-${{ matrix.arch }}
+      group: windmill-ce-docker-cache-replay-${{ inputs.builder }}-${{ matrix.arch }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -44,7 +64,16 @@ jobs:
       packages: write
     env:
       IMAGE: ghcr.io/boringcache/windmill-ce-cache-pilot
+      ARCH: ${{ matrix.arch }}
+      BUILDER: ${{ inputs.builder }}
+      BORINGCACHE_DEFAULT_WORKSPACE: ${{ vars.WINDMILL_DOCKER_CACHE_WORKSPACE }}
     steps:
+      - name: Record the runner
+        run: |
+          printf '%s on %s: %s CPUs (%s), %s GiB memory\n' "$BUILDER" "$RUNNER_NAME" "$(nproc)" \
+            "$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -1)" \
+            "$(free -g | awk '/^Mem:/ {print $2}')" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Checkout target commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -64,7 +93,10 @@ jobs:
         env:
           TARGET_COMMIT: ${{ inputs.commit }}
           CACHE_TAG: ${{ inputs.cache_tag }}
-          ARCH: ${{ matrix.arch }}
+          OCI_DEBUG: ${{ inputs.oci_debug }}
+          SECURITY_GROUP: ${{ vars.WINDMILL_PILOT_SECURITY_GROUP }}
+          SUBNET_A: ${{ vars.WINDMILL_PILOT_SUBNET_A }}
+          SUBNET_C: ${{ vars.WINDMILL_PILOT_SUBNET_C }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$TARGET_COMMIT"
@@ -81,28 +113,155 @@ jobs:
             "--platform", "linux/${ARCH}",
             "--build-arg", "features=oss_core,operator,all_languages,jemalloc,dind,agent_worker_server",
             "--build-arg", "WM_BUILD_VERSION=${TARGET_COMMIT}",
+            "--progress", "plain",
             "--metadata-file", "${RUNNER_TEMP}/windmill-image.json",
             "--output", "type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true",
             ".",
           ]
           EOF
 
+          if [[ "$OCI_DEBUG" == true ]]; then
+            echo 'RUST_LOG=error,boring_cache_cli::serve::http::handlers=debug' >> "$GITHUB_ENV"
+          fi
+
+          [[ "$BUILDER" == aws ]] || exit 0
+          if [[ "$ARCH" == amd64 ]]; then
+            ami=ami-08b275ac6cc5dbefb instance=c8a.4xlarge subnets=("$SUBNET_A" "$SUBNET_C")
+            storage=$'disk-gb = 150\ndisk-iops = 16000\ndisk-throughput = 590'
+          else
+            ami=ami-06091221e434950ae instance=c8gd.4xlarge subnets=("$SUBNET_C" "$SUBNET_A")
+            storage=$'disk-gb = 40\nlocal-nvme = true'
+          fi
+          remote() {
+            local fallback=${3:+"fallback-remotes = [\"$3\"]"}
+            cat >> .boringcache.toml <<EOF
+
+          [remotes.$1]
+          provider = "aws"
+          region = "us-east-1"
+          image = "$ami"
+          instance-type = "$instance"
+          subnet-id = "$2"
+          security-group-ids = ["$SECURITY_GROUP"]
+          user = "ubuntu"
+          $storage
+          market = "on-demand"
+          fallback = "fail"
+          $fallback
+
+          [remotes.$1.tags]
+          "boringcache:purpose" = "windmill-pilot"
+          "boringcache:pilot-job" = "$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH"
+
+          [remotes.$1.worker]
+          timeout-seconds = 6000
+          EOF
+          }
+          remote aws "${subnets[0]}" aws-second-zone
+          remote aws-second-zone "${subnets[1]}"
+
       - name: Build and push Windmill CE image
+        if: inputs.builder != 'aws'
         uses: boringcache/one@a2894d17026fed0b59cbe65fa3299f706fc6e07a # v1.50.1
-        env:
-          BORINGCACHE_DEFAULT_WORKSPACE: ${{ vars.WINDMILL_DOCKER_CACHE_WORKSPACE }}
         with:
+          cli-version: ${{ inputs.cli_version }}
           mode: docker
           trust-policy: publish
           fail-on-cache-error: true
-          diagnostics: summary
+          diagnostics: ${{ inputs.oci_debug && 'verbose' || 'summary' }}
+
+      - name: Assume the pilot AWS role
+        if: inputs.builder == 'aws'
+        id: aws
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ secrets.WINDMILL_PILOT_ROLE }}
+          role-duration-seconds: 7200
+          role-session-name: windmill-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.arch }}
+          output-credentials: true
+          unset-current-credentials: true
+          translate-env-variables: false
+
+      - name: Allow SSH from this runner
+        if: inputs.builder == 'aws'
+        id: ssh
+        env:
+          SECURITY_GROUP: ${{ vars.WINDMILL_PILOT_SECURITY_GROUP }}
+        run: |
+          set -euo pipefail
+          ip=$(curl -4fsSL --retry 3 https://checkip.amazonaws.com)
+          cidr=$(python3 -c 'import ipaddress, sys; print(f"{ipaddress.IPv4Address(sys.argv[1].strip())}/32")' "$ip")
+          permissions=$(jq -nc --arg cidr "$cidr" --arg name "windmill-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$ARCH" \
+            '[{IpProtocol:"tcp",FromPort:22,ToPort:22,IpRanges:[{CidrIp:$cidr,Description:$name}]}]')
+          rule=$(aws ec2 authorize-security-group-ingress --group-id "$SECURITY_GROUP" --ip-permissions "$permissions" \
+            --query 'SecurityGroupRules[0].SecurityGroupRuleId' --output text)
+          test -n "$rule" && test "$rule" != None
+          echo "rule=$rule" >> "$GITHUB_OUTPUT"
+
+      - name: Install the BoringCache CLI
+        if: inputs.builder == 'aws'
+        env:
+          CLI_VERSION: ${{ inputs.cli_version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/boringcache-cli"
+          asset="boringcache-linux-musl-$ARCH"
+          mkdir -p "$dir"
+          gh release download "$CLI_VERSION" -R boringcache/cli -D "$dir" -p "$asset" -p SHA256SUMS
+          (cd "$dir" && grep -E "^[0-9a-f]{64}  $asset\$" SHA256SUMS | sha256sum -c -)
+          install -m 0755 "$dir/$asset" "$dir/boringcache"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Build and push Windmill CE image on AWS
+        if: inputs.builder == 'aws'
+        env:
+          AWS_CREDENTIAL_EXPIRATION: ${{ fromJSON(steps.aws.outputs.aws-expiration) }}
+        run: boringcache ci run --fail-on-cache-error -- boringcache docker --verbose --remote aws --write
+
+      - name: Remove runner SSH access
+        if: always() && steps.ssh.outputs.rule != ''
+        env:
+          SECURITY_GROUP: ${{ vars.WINDMILL_PILOT_SECURITY_GROUP }}
+          RULE: ${{ steps.ssh.outputs.rule }}
+        run: aws ec2 revoke-security-group-ingress --group-id "$SECURITY_GROUP" --security-group-rule-ids "$RULE"
 
       - name: Verify published digest
-        env:
-          ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           digest=$(jq -er '."containerimage.digest" | select(test("^sha256:[a-f0-9]{64}$"))' "$RUNNER_TEMP/windmill-image.json")
           ref="${IMAGE}@${digest}"
           docker buildx imagetools inspect "$ref"
-          printf 'Verified published Windmill CE %s image: %s\n' "$ARCH" "$ref" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Verified published Windmill CE %s image from %s: %s\n' "$ARCH" "$BUILDER" "$ref" >> "$GITHUB_STEP_SUMMARY"
+
+  verify-workers:
+    needs: ce
+    if: always() && inputs.builder == 'aws' && needs.ce.result != 'skipped'
+    runs-on: ubuntu-24.04
+    environment: windmill-docker-pilot
+    timeout-minutes: 5
+    permissions:
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ secrets.WINDMILL_PILOT_ROLE }}
+          role-session-name: windmill-cleanup-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Verify no pilot workers from this run remain
+        run: |
+          for _ in {1..6}; do
+            instances=$(aws ec2 describe-instances \
+              --filters "Name=tag:boringcache:pilot-job,Values=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-*" \
+                'Name=instance-state-name,Values=pending,running,stopping,stopped' \
+              --query 'Reservations[].Instances[].[InstanceId,State.Name]' --output json)
+            if jq -e 'length == 0' <<< "$instances" > /dev/null; then
+              echo 'No pilot EC2 instances from this run remain.'
+              exit 0
+            fi
+            sleep 5
+          done
+          echo 'Pilot EC2 instances from this run remain:' >&2
+          jq -r '.[] | @tsv' <<< "$instances" >&2
+          exit 1
