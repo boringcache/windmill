@@ -1,0 +1,20 @@
+[adapters.cargo]
+profiles = ["backend-tests"]
+compiler-cache = "sccache"
+no-git = true
+
+[adapters.sccache]
+tag = "backend-rust"
+
+[profiles.backend-tests]
+entries = ["cargo-registry-cache", "cargo-registry-index", "cargo-git-db", "cargo-target"]
+
+[entries.cargo-target]
+tag = "backend-tests-target"
+exclude = ["debug/deps/*-????????????????", "debug/windmill"]
+
+[adapters.docker]
+tag = "windmill-ce"
+no-git = true
+mount-cache = true
+command = ["docker", "buildx", "bake", "--metadata-file", "ce-metadata.json", "ce"]

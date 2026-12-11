@@ -21,6 +21,9 @@ defaults:
 jobs:
   cargo_test:
     runs-on: ubicloud-standard-16
+    permissions:
+      contents: read
+      id-token: write
     services:
       postgres:
         image: postgres
@@ -106,14 +109,16 @@ jobs:
         working-directory: /
       - uses: actions-rust-lang/setup-rust-toolchain@v1.17.0
         with:
-          cache-workspaces: backend
+          cache: false
           toolchain: 1.97.0
-          # ubicloud's cache is not scoped per branch, so a PR's save is restored by main and every
-          # other PR. Each save keeps the artifacts it restored, so PR saves grew the cache from
-          # ~2GB to ~8GB compressed and the restored target dir filled the runner's disk at link
-          # time. Save from main only; bump cache-key to drop a bloated cache.
-          cache-key: v2
-          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.20.1
+      - uses: boringcache/one@5f8d847867f86f6de491c92cc7211a7988e704de # v1.53.0
+        with:
+          mode: cargo
+          working-directory: backend
+          trust-policy: ${{ github.ref == 'refs/heads/main' && 'publish' || 'restore' }}
       - name: Fix stale v8 build cache
         working-directory: ./backend
         run: |
@@ -286,12 +291,6 @@ jobs:
           # units (rustc ~2.6GB, mold ~1GB each) overlap to exhaust the 64GB
           # runner. Matches backend-test-windows.yml, which already uses 8.
           CARGO_BUILD_JOBS: 8
-          # Incremental compilation is per-run dead weight in CI: rust-cache
-          # (cache-workspaces above) restores compiled dependency artifacts but
-          # never persists target/**/incremental, so there is no prior state to
-          # reuse in a one-shot `cargo test`. It only adds per-crate memory
-          # overhead and extra disk. Off here (kept on for local dev via
-          # .cargo/config.toml). Matches backend-test-windows.yml.
           CARGO_INCREMENTAL: "0"
           # backend/Cargo.toml keeps line tables on profile.dev for the (large)
           # windmill workspace crates; that debug info is emitted into every

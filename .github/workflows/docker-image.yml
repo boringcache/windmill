@@ -36,15 +36,24 @@ concurrency:
 permissions: write-all
 
 jobs:
-  build:
-    runs-on: ubicloud
-    if: (github.event_name != 'workflow_dispatch') || (github.event.inputs &&
-      !github.event.inputs.ee)
-    # Jobs that build from, extract or retag this image must reference it by
-    # this digest: concurrent main-branch runs push :dev too, so a tag run
-    # reading :dev can ship a main build under the release version.
+  build_ce_platform:
+    if: github.event_name != 'workflow_dispatch' || !inputs.ee
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubicloud-standard-16
+          - arch: arm64
+            runner: ubicloud-standard-16-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
     outputs:
-      digest: ${{ steps.docker_build.outputs.digest }}
+      amd64: ${{ steps.digest.outputs.amd64 }}
+      arm64: ${{ steps.digest.outputs.arm64 }}
+      tags: ${{ steps.meta-public.outputs.tags }}
     steps:
       - uses: actions/checkout@v4.4.0
         with:
@@ -64,10 +73,6 @@ jobs:
           path: ./windmill-ee-private
           ref: ${{ env.ee_repo_ref }}
           token: ${{ secrets.WINDMILL_EE_PRIVATE_ACCESS }}
-
-      # - name: Set up Docker Buildx
-      #   uses: docker/setup-buildx-action@v2
-      - uses: depot/setup-action@v1.7.2
 
       - name: Login to registry
         uses: docker/login-action@v3.7.0
@@ -92,22 +97,57 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
 
-      - name: Build and push publicly
-        id: docker_build
-        uses: depot/build-push-action@v1.19.0
+      - name: Build CE for ${{ matrix.arch }}
+        uses: boringcache/one@5f8d847867f86f6de491c92cc7211a7988e704de # v1.53.0
+        env:
+          ARCH: ${{ matrix.arch }}
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          WM_BUILD_VERSION: ${{ github.sha }}
+          SBOM: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
+          BUILDX_BAKE_FILE: .github/docker-bake-ce.hcl:${{ steps.meta-public.outputs.bake-file-labels }}
+          BORINGCACHE_EPHEMERAL_PRIVILEGED_RUNNER: "1"
         with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          sbom: ${{ startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' }}
-          build-args: |
-            features=ce
-            WM_BUILD_VERSION=${{ github.sha }}
-          tags: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.DEV_SHA }}
-            ${{ steps.meta-public.outputs.tags }}
-          labels: |
-            ${{ steps.meta-public.outputs.labels }}
+          mode: docker
+          fail-on-cache-error: true
+
+      - name: Record platform digest
+        id: digest
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          digest=$(jq -er '.ce["containerimage.digest"]' ce-metadata.json)
+          echo "$ARCH=$digest" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: build_ce_platform
+    runs-on: ubicloud
+    outputs:
+      digest: ${{ steps.docker_build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4.4.0
+
+      - name: Login to registry
+        uses: docker/login-action@v3.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish multi-platform CE image
+        id: docker_build
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          TAGS: ${{ needs.build_ce_platform.outputs.tags }}
+          AMD64: ${{ needs.build_ce_platform.outputs.amd64 }}
+          ARM64: ${{ needs.build_ce_platform.outputs.arm64 }}
+        run: |
+          tags=(--tag "$IMAGE:$DEV_SHA")
+          while IFS= read -r tag; do
+            [[ -z "$tag" ]] || tags+=(--tag "$tag")
+          done <<< "$TAGS"
+          docker buildx imagetools create "${tags[@]}" --metadata-file index.json "$IMAGE@$AMD64" "$IMAGE@$ARM64"
+          digest=$(jq -er '."containerimage.descriptor".digest' index.json)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Sign and attest release image
         if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
